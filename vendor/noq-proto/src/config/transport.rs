@@ -157,18 +157,22 @@ impl TransportConfig {
         self
     }
 
-    /// Whether to implement fair queuing for send streams having the same priority.
+    /// Sets the default incremental flag for send streams.
     ///
-    /// When enabled, connections schedule data from outgoing streams having the same priority in a
-    /// round-robin fashion. When disabled, streams are scheduled in the order they are written to.
+    /// With the default incremental value of `true`, streams take turns in round-robin order.
+    /// Passing `false` is equivalent to setting `incremental = false` on every stream while leaving
+    /// all streams in the same priority group. The scheduler favors lower stream IDs in that case.
     ///
-    /// Note that this only affects streams with the same priority. Higher priority streams always
-    /// take precedence over lower priority streams.
+    /// [`SendStream::set_priority`] assigns a stream to a priority group. Streams have priority 0
+    /// by default. Higher-priority streams are scheduled first. [`SendStream::set_incremental`]
+    /// overrides the default for one stream. Within a group, non-incremental streams are scheduled
+    /// before incremental streams, and incremental streams take turns.
     ///
-    /// Disabling fairness can reduce fragmentation and protocol overhead for workloads that use
-    /// many small streams.
-    pub fn send_fairness(&mut self, value: bool) -> &mut Self {
-        self.send_fairness = value;
+    /// [`SendStream::set_priority`]: crate::SendStream::set_priority
+    /// [`SendStream::set_incremental`]: crate::SendStream::set_incremental
+    #[deprecated(note = "use SendStream::set_incremental and SendStream::set_priority instead")]
+    pub fn send_fairness(&mut self, default_incremental: bool) -> &mut Self {
+        self.send_fairness = default_incremental;
         self
     }
 
@@ -434,7 +438,7 @@ impl TransportConfig {
     /// existing paths.
     ///
     /// The idle timeout will only apply to paths of a multipath-negotiated connection. Before
-    /// multipath is negotiated, only the connection-wide max idle timeout is in effect.   
+    /// multipath is negotiated, only the connection-wide max idle timeout is in effect.
     ///
     /// [`Connection::set_path_max_idle_timeout`]: crate::Connection::set_path_max_idle_timeout
     pub fn default_path_max_idle_timeout(&mut self, timeout: Option<Duration>) -> &mut Self {

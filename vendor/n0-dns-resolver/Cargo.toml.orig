@@ -1,6 +1,6 @@
 [package]
 name = "n0-dns-resolver"
-version = "0.1.0"
+version = "0.1.2"
 edition = "2024"
 readme = "README.md"
 description = "A small async DNS stub resolver built on simple-dns, used by iroh."
@@ -12,8 +12,9 @@ rust-version = "1.91"
 
 [lints.rust]
 missing_debug_implementations = "warn"
-# The transport_tls, transport_https, with_rustls and with_crypto_provider cfgs
-# are emitted (with their check-cfg) by build.rs; only the docs.rs cfg is here.
+# The transport_tls, transport_https, https_http1, https_http2, with_rustls and
+# with_crypto_provider cfgs are emitted (with their check-cfg) by build.rs; only
+# the docs.rs cfg is here.
 unexpected_cfgs = { level = "warn", check-cfg = [
     "cfg(n0_dns_resolver_docsrs)",
 ] }
@@ -22,16 +23,15 @@ unexpected_cfgs = { level = "warn", check-cfg = [
 unused-async = "warn"
 
 [dependencies]
-socket2 = { version = "0.6", optional = true }
 derive_more = { version = "2.0.1", features = ["display"] }
 lru = "0.18.0"
 n0-error = "1.0.0"
 n0-future = "0.3"
 rand = "0.10"
-reqwest = { path = "../reqwest013", version = "0.13", default-features = false, features = ["rustls-no-provider"], optional = true }
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"], optional = true }
 rustc-hash = "2.1.3"
-rustls = { version = "0.23.45", default-features = false, optional = true }
-simple-dns = "0.12"
+rustls = { version = "0.23.46", default-features = false, optional = true }
+simple-dns = "0.13.1"
 tokio = { version = "1", features = ["macros", "sync", "io-util", "net"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["logging"], optional = true }
 tracing = "0.1"
@@ -48,12 +48,16 @@ system-configuration = "0.8"
 ipconfig = "0.3"
 
 [features]
-native-socket-initializer = ["dep:socket2", "reqwest?/native-socket-initializer"]
 default = ["transport-tls", "transport-https", "tls-ring"]
 # DNS-over-TLS and DNS-over-HTTPS both build on rustls; each pulls the roots used
 # to build a default client config when the caller does not supply one.
 transport-tls = ["dep:rustls", "dep:tokio-rustls", "dep:webpki-roots"]
-transport-https = ["dep:reqwest", "dep:rustls", "dep:webpki-roots"]
+# DNS-over-HTTPS over HTTP/1.1 and HTTP/2, offering HTTP/2 first.
+transport-https = ["transport-https-http1", "transport-https-http2"]
+# DNS-over-HTTPS restricted to one HTTP version. Some providers, Quad9 among
+# them, no longer serve DoH over HTTP/1.1.
+transport-https-http1 = ["dep:reqwest", "dep:rustls", "dep:webpki-roots"]
+transport-https-http2 = ["dep:reqwest", "dep:rustls", "dep:webpki-roots", "reqwest/http2"]
 # A rustls crypto provider, used to build that default client config.
 tls-ring = ["rustls?/ring"]
 tls-aws-lc-rs = ["rustls?/aws-lc-rs"]
@@ -63,12 +67,12 @@ android-activity = { version = "0.6", features = ["native-activity"] }
 paranoid-android = "0.2.2"
 
 [dev-dependencies]
-rcgen = "0.14"
 hickory-resolver = { version = "0.26.0", features = ["tokio", "system-config"] }
 http = "1"
 iroh-base = { version = "1.0.3", default-features = false, features = ["key"] }
 tokio = { version = "1", features = ["macros", "rt"] }
 tracing-subscriber = "0.3.23"
+rcgen = "0.14"
 
 [package.metadata.docs.rs]
 all-features = true
@@ -82,8 +86,6 @@ allowed_external_types = [
     "rustls::client::client_conn::ClientConfig",
     # TransportError exposes the reqwest error behind DNS-over-HTTPS failures.
     "reqwest::error::Error",
-    "std::os::fd::owned::BorrowedFd",
-    "std::os::windows::io::socket::BorrowedSocket",
 ]
 
 [package.metadata.android]
@@ -111,8 +113,3 @@ required-features = ["transport-https", "tls-ring"]
 name = "compare_iroh_lookups_android"
 required-features = ["transport-https", "tls-ring"]
 crate-type = ["cdylib"]
-
-[[test]]
-name = "native_socket_policy"
-path = "tests/native_socket_policy.rs"
-required-features = ["native-socket-initializer", "transport-tls", "transport-https", "tls-ring"]

@@ -26,6 +26,12 @@ pub const DEFAULT_METRICS_PORT: u16 = 9090;
 /// which seems reasonable for a server.
 pub const DEFAULT_KEY_CACHE_CAPACITY: usize = 1024 * 1024;
 
+/// Listen backlog when none is configured.
+/// Tokio and std default to 128, which
+/// overflows under bursts of slow handshakes.
+#[cfg(feature = "server")]
+pub(crate) const DEFAULT_LISTEN_BACKLOG: u32 = 1024;
+
 /// Contains all timeouts that we use in `iroh`.
 #[cfg(not(wasm_browser))]
 pub mod timeouts {
@@ -39,6 +45,20 @@ pub mod timeouts {
     /// wait before starting the next connection attempt. A faster failure
     /// starts the next attempt immediately.
     pub(crate) const CONNECTION_ATTEMPT_DELAY: Duration = Duration::from_millis(250);
+
+    /// How long [`RelayTransportPolicy::Auto`](crate::RelayTransportPolicy) lets
+    /// the QUIC handshake run before the WebSocket relay dial starts beside it.
+    ///
+    /// This is the only carriage-race delay. It matches the RFC 8305 connection
+    /// attempt delay used for address families.
+    pub const RELAY_QUIC_STAGGER: Duration = Duration::from_millis(250);
+
+    /// How long one network stays on the WebSocket relay after that dial won
+    /// because QUIC did not finish.
+    ///
+    /// A different local network drops the mark immediately. This is the only
+    /// lifetime for the mark.
+    pub const UDP_RELAY_BLOCKED_TTL: Duration = Duration::from_secs(5 * 60);
 
     /// Happy Eyeballs (RFC 8305) Resolution Delay: when the non-preferred
     /// address family resolves first, wait this long for the preferred family

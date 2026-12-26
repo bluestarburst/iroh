@@ -1,23 +1,22 @@
 use std::error::Error as StdError;
 use std::fmt;
-use std::future::Future;
 use std::io;
 use std::marker::PhantomData;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::pin::Pin;
+use std::pin::{Pin, pin};
 use std::sync::Arc;
-use std::task::{self, ready, Poll};
+use std::task::{self, Poll, ready};
 use std::time::Duration;
 
 use futures_util::future::Either;
 use http::uri::{Scheme, Uri};
 use pin_project_lite::pin_project;
 use socket2::TcpKeepalive;
-use tokio::net::{TcpSocket, TcpStream};
+use tokio::net::TcpStream;
 use tokio::time::Sleep;
 use tracing::{debug, trace, warn};
 
-use super::dns::{self, resolve, GaiResolver, Resolve};
+use super::dns::{self, GaiResolver, Resolve, resolve};
 use super::{Connected, Connection};
 use crate::rt::TokioIo;
 
@@ -77,6 +76,7 @@ struct Config {
     connect_timeout: Option<Duration>,
     enforce_http: bool,
     happy_eyeballs_timeout: Option<Duration>,
+    linger: Option<Duration>,
     tcp_keepalive_config: TcpKeepaliveConfig,
     local_address_ipv4: Option<Ipv4Addr>,
     local_address_ipv6: Option<Ipv6Addr>,
@@ -96,6 +96,8 @@ struct Config {
         target_os = "watchos",
     ))]
     interface: Option<std::ffi::CString>,
+    #[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))]
+    mark: Option<u32>,
     #[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))]
     tcp_user_timeout: Option<Duration>,
 }
@@ -122,11 +124,7 @@ impl TcpKeepaliveConfig {
         if let Some(retries) = self.retries {
             ka = Self::ka_with_retries(ka, retries, &mut dirty)
         };
-        if dirty {
-            Some(ka)
-        } else {
-            None
-        }
+        if dirty { Some(ka) } else { None }
     }
 
     #[cfg(
@@ -239,6 +237,7 @@ impl<R> HttpConnector<R> {
                 connect_timeout: None,
                 enforce_http: true,
                 happy_eyeballs_timeout: Some(Duration::from_millis(300)),
+                linger: None,
                 tcp_keepalive_config: TcpKeepaliveConfig::default(),
                 local_address_ipv4: None,
                 local_address_ipv6: None,
@@ -259,6 +258,8 @@ impl<R> HttpConnector<R> {
                     target_os = "watchos",
                 ))]
                 interface: None,
+                #[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))]
+                mark: None,
                 #[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))]
                 tcp_user_timeout: None,
             }),
@@ -304,6 +305,22 @@ impl<R> HttpConnector<R> {
     #[inline]
     pub fn set_keepalive_retries(&mut self, retries: Option<u32>) {
         self.config_mut().tcp_keepalive_config.retries = retries;
+    }
+
+    /// Sets the `SO_LINGER` duration for TCP sockets.
+    ///
+    /// Default is `None`, leaving the socket's linger option unchanged.
+    ///
+    /// A zero duration enables abortive close: closing the socket discards
+    /// unsent data and resets the connection instead of closing it gracefully.
+    /// A nonzero duration may block socket closure while pending data is sent,
+    /// depending on the platform. This option does not close active connections.
+    ///
+    /// If the platform rejects the option, a warning is logged and the
+    /// connection attempt continues.
+    #[inline]
+    pub fn set_linger(&mut self, linger: Option<Duration>) {
+        self.config_mut().linger = linger;
     }
 
     /// Set that all sockets have `SO_NODELAY` set to the supplied value `nodelay`.
@@ -444,6 +461,26 @@ impl<R> HttpConnector<R> {
         self
     }
 
+    /// Sets the mark on sockets produced by this connector.
+    ///
+    /// This sets the `SO_MARK` option on the socket (see [`man 7 socket`]
+    /// for details). The mark can be matched by policy routing rules and
+    /// packet filters.
+    ///
+    /// Setting the mark requires the binary to either have `CAP_NET_ADMIN`
+    /// or to be run as root.
+    ///
+    /// This function is only available on the following operating systems:
+    /// - Linux, including Android
+    /// - Fuchsia
+    ///
+    /// [`man 7 socket`]: https://man7.org/linux/man-pages/man7/socket.7.html
+    #[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))]
+    #[inline]
+    pub fn set_mark(&mut self, mark: Option<u32>) {
+        self.config_mut().mark = mark;
+    }
+
     /// Sets the value of the TCP_USER_TIMEOUT option on the socket.
     #[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))]
     #[inline]
@@ -551,7 +588,7 @@ where
         let config = &self.config;
 
         let (host, port) = get_host_port(config, &dst)?;
-        let host = host.trim_start_matches('[').trim_end_matches(']');
+        let host = crate::client::strip_ipv6_brackets(host);
 
         // If the host is already an IP addr (v4 or v6),
         // skip resolving the dns and start connecting right away.
@@ -749,7 +786,13 @@ impl<'a> ConnectingTcp<'a> {
             }
         } else {
             ConnectingTcp {
-                preferred: ConnectingTcpRemote::new(remote_addrs, config.connect_timeout),
+                preferred: ConnectingTcpRemote::new(
+                    remote_addrs.filter_by_local_address(
+                        config.local_address_ipv4,
+                        config.local_address_ipv6,
+                    ),
+                    config.connect_timeout,
+                ),
                 fallback: None,
                 config,
             }
@@ -861,6 +904,12 @@ fn connect(
         })?;
     }
 
+    if let Some(linger) = config.linger {
+        if let Err(e) = socket.set_linger(Some(linger)) {
+            warn!("tcp set_linger error: {}", e);
+        }
+    }
+
     // When constructing a Tokio `TcpSocket` from a raw fd/socket, the user is
     // responsible for ensuring O_NONBLOCK is set.
     socket
@@ -926,6 +975,14 @@ fn connect(
         }
     }
 
+    // On Linux-like systems, set the packet mark using `SO_MARK`.
+    #[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))]
+    if let Some(mark) = config.mark {
+        socket
+            .set_mark(mark)
+            .map_err(ConnectError::m("tcp set_mark error"))?;
+    }
+
     #[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))]
     if let Some(tcp_user_timeout) = &config.tcp_user_timeout {
         if let Err(e) = socket.set_tcp_user_timeout(Some(*tcp_user_timeout)) {
@@ -942,7 +999,7 @@ fn connect(
     .map_err(ConnectError::m("tcp bind local error"))?;
 
     // Convert the `Socket` to a Tokio `TcpSocket`.
-    let socket = TcpSocket::from_std_stream(socket.into());
+    let socket = tokio::net::TcpSocket::from_std_stream(socket.into());
 
     if config.reuse_address {
         if let Err(e) = socket.set_reuseaddr(true) {
@@ -981,14 +1038,9 @@ impl ConnectingTcp<'_> {
         match self.fallback {
             None => self.preferred.connect(self.config).await,
             Some(mut fallback) => {
-                let preferred_fut = self.preferred.connect(self.config);
-                futures_util::pin_mut!(preferred_fut);
-
-                let fallback_fut = fallback.remote.connect(self.config);
-                futures_util::pin_mut!(fallback_fut);
-
-                let fallback_delay = fallback.delay;
-                futures_util::pin_mut!(fallback_delay);
+                let preferred_fut = pin!(self.preferred.connect(self.config));
+                let fallback_fut = pin!(fallback.remote.connect(self.config));
+                let fallback_delay = pin!(fallback.delay);
 
                 let (result, future) =
                     match futures_util::future::select(preferred_fut, fallback_delay).await {
@@ -1039,7 +1091,6 @@ fn set_port(addr: &mut SocketAddr, host_port: u16, explicit: bool) {
 
 #[cfg(test)]
 mod tests {
-    use std::io;
     use std::net::SocketAddr;
 
     use ::http::Uri;
@@ -1047,7 +1098,7 @@ mod tests {
     use crate::client::legacy::connect::http::TcpKeepaliveConfig;
 
     use super::super::sealed::{Connect, ConnectSvc};
-    use super::{Config, ConnectError, HttpConnector};
+    use super::HttpConnector;
 
     use super::set_port;
 
@@ -1152,6 +1203,26 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn local_address_filters_incompatible_remote_addrs_without_happy_eyeballs() {
+        use std::net::TcpListener;
+
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = server.local_addr().unwrap().port();
+
+        let mut connector = HttpConnector::new();
+        connector.set_local_address(Some("::1".parse().unwrap()));
+        connector.set_happy_eyeballs_timeout(None);
+
+        let err = connect(
+            connector,
+            format!("http://127.0.0.1:{port}").parse().unwrap(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(&*err.msg, "tcp connect error");
+    }
+
     // NOTE: pnet crate that we use in this test doesn't compile on Windows
     #[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))]
     #[tokio::test]
@@ -1201,220 +1272,6 @@ mod tests {
             interface.clone(),
         )
         .await;
-    }
-
-    #[test]
-    #[ignore] // TODO
-    #[cfg_attr(not(feature = "__internal_happy_eyeballs_tests"), ignore)]
-    fn client_happy_eyeballs() {
-        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpListener};
-        use std::time::{Duration, Instant};
-
-        use super::dns;
-        use super::ConnectingTcp;
-
-        let server4 = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = server4.local_addr().unwrap();
-        let _server6 = TcpListener::bind(format!("[::1]:{}", addr.port())).unwrap();
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-
-        let local_timeout = Duration::default();
-        let unreachable_v4_timeout = measure_connect(unreachable_ipv4_addr()).1;
-        let unreachable_v6_timeout = measure_connect(unreachable_ipv6_addr()).1;
-        let fallback_timeout = std::cmp::max(unreachable_v4_timeout, unreachable_v6_timeout)
-            + Duration::from_millis(250);
-
-        let scenarios = &[
-            // Fast primary, without fallback.
-            (&[local_ipv4_addr()][..], 4, local_timeout, false),
-            (&[local_ipv6_addr()][..], 6, local_timeout, false),
-            // Fast primary, with (unused) fallback.
-            (
-                &[local_ipv4_addr(), local_ipv6_addr()][..],
-                4,
-                local_timeout,
-                false,
-            ),
-            (
-                &[local_ipv6_addr(), local_ipv4_addr()][..],
-                6,
-                local_timeout,
-                false,
-            ),
-            // Unreachable + fast primary, without fallback.
-            (
-                &[unreachable_ipv4_addr(), local_ipv4_addr()][..],
-                4,
-                unreachable_v4_timeout,
-                false,
-            ),
-            (
-                &[unreachable_ipv6_addr(), local_ipv6_addr()][..],
-                6,
-                unreachable_v6_timeout,
-                false,
-            ),
-            // Unreachable + fast primary, with (unused) fallback.
-            (
-                &[
-                    unreachable_ipv4_addr(),
-                    local_ipv4_addr(),
-                    local_ipv6_addr(),
-                ][..],
-                4,
-                unreachable_v4_timeout,
-                false,
-            ),
-            (
-                &[
-                    unreachable_ipv6_addr(),
-                    local_ipv6_addr(),
-                    local_ipv4_addr(),
-                ][..],
-                6,
-                unreachable_v6_timeout,
-                true,
-            ),
-            // Slow primary, with (used) fallback.
-            (
-                &[slow_ipv4_addr(), local_ipv4_addr(), local_ipv6_addr()][..],
-                6,
-                fallback_timeout,
-                false,
-            ),
-            (
-                &[slow_ipv6_addr(), local_ipv6_addr(), local_ipv4_addr()][..],
-                4,
-                fallback_timeout,
-                true,
-            ),
-            // Slow primary, with (used) unreachable + fast fallback.
-            (
-                &[slow_ipv4_addr(), unreachable_ipv6_addr(), local_ipv6_addr()][..],
-                6,
-                fallback_timeout + unreachable_v6_timeout,
-                false,
-            ),
-            (
-                &[slow_ipv6_addr(), unreachable_ipv4_addr(), local_ipv4_addr()][..],
-                4,
-                fallback_timeout + unreachable_v4_timeout,
-                true,
-            ),
-        ];
-
-        // Scenarios for IPv6 -> IPv4 fallback require that host can access IPv6 network.
-        // Otherwise, connection to "slow" IPv6 address will error-out immediately.
-        let ipv6_accessible = measure_connect(slow_ipv6_addr()).0;
-
-        for &(hosts, family, timeout, needs_ipv6_access) in scenarios {
-            if needs_ipv6_access && !ipv6_accessible {
-                continue;
-            }
-
-            let (start, stream) = rt
-                .block_on(async move {
-                    let addrs = hosts
-                        .iter()
-                        .map(|host| (*host, addr.port()).into())
-                        .collect();
-                    let cfg = Config {
-                        local_address_ipv4: None,
-                        local_address_ipv6: None,
-                        connect_timeout: None,
-                        tcp_keepalive_config: TcpKeepaliveConfig::default(),
-                        happy_eyeballs_timeout: Some(fallback_timeout),
-                        nodelay: false,
-                        reuse_address: false,
-                        enforce_http: false,
-                        send_buffer_size: None,
-                        recv_buffer_size: None,
-                        #[cfg(any(
-                            target_os = "android",
-                            target_os = "fuchsia",
-                            target_os = "linux"
-                        ))]
-                        interface: None,
-                        #[cfg(any(
-                            target_os = "illumos",
-                            target_os = "ios",
-                            target_os = "macos",
-                            target_os = "solaris",
-                            target_os = "tvos",
-                            target_os = "visionos",
-                            target_os = "watchos",
-                        ))]
-                        interface: None,
-                        #[cfg(any(
-                            target_os = "android",
-                            target_os = "fuchsia",
-                            target_os = "linux"
-                        ))]
-                        tcp_user_timeout: None,
-                    };
-                    let connecting_tcp = ConnectingTcp::new(dns::SocketAddrs::new(addrs), &cfg);
-                    let start = Instant::now();
-                    Ok::<_, ConnectError>((start, ConnectingTcp::connect(connecting_tcp).await?))
-                })
-                .unwrap();
-            let res = if stream.peer_addr().unwrap().is_ipv4() {
-                4
-            } else {
-                6
-            };
-            let duration = start.elapsed();
-
-            // Allow actual duration to be +/- 150ms off.
-            let min_duration = if timeout >= Duration::from_millis(150) {
-                timeout - Duration::from_millis(150)
-            } else {
-                Duration::default()
-            };
-            let max_duration = timeout + Duration::from_millis(150);
-
-            assert_eq!(res, family);
-            assert!(duration >= min_duration);
-            assert!(duration <= max_duration);
-        }
-
-        fn local_ipv4_addr() -> IpAddr {
-            Ipv4Addr::new(127, 0, 0, 1).into()
-        }
-
-        fn local_ipv6_addr() -> IpAddr {
-            Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 1).into()
-        }
-
-        fn unreachable_ipv4_addr() -> IpAddr {
-            Ipv4Addr::new(127, 0, 0, 2).into()
-        }
-
-        fn unreachable_ipv6_addr() -> IpAddr {
-            Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 2).into()
-        }
-
-        fn slow_ipv4_addr() -> IpAddr {
-            // RFC 6890 reserved IPv4 address.
-            Ipv4Addr::new(198, 18, 0, 25).into()
-        }
-
-        fn slow_ipv6_addr() -> IpAddr {
-            // RFC 6890 reserved IPv6 address.
-            Ipv6Addr::new(2001, 2, 0, 0, 0, 0, 0, 254).into()
-        }
-
-        fn measure_connect(addr: IpAddr) -> (bool, Duration) {
-            let start = Instant::now();
-            let result =
-                std::net::TcpStream::connect_timeout(&(addr, 80).into(), Duration::from_secs(1));
-
-            let reachable = result.is_ok() || result.unwrap_err().kind() == io::ErrorKind::TimedOut;
-            let duration = start.elapsed();
-            (reachable, duration)
-        }
     }
 
     use std::time::Duration;

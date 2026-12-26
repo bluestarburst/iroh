@@ -6,7 +6,7 @@
 
 use std::error::Error as StdError;
 use std::fmt;
-use std::future::{poll_fn, Future};
+use std::future::poll_fn;
 use std::pin::Pin;
 use std::task::{self, Poll};
 use std::time::Duration;
@@ -14,18 +14,23 @@ use std::time::Duration;
 use futures_util::future::{self, Either, FutureExt, TryFutureExt};
 use http::uri::Scheme;
 use hyper::client::conn::TrySendError as ConnTrySendError;
-use hyper::header::{HeaderValue, HOST};
+use hyper::header::{HOST, HeaderValue};
 use hyper::rt::Timer;
-use hyper::{body::Body, Method, Request, Response, Uri, Version};
+use hyper::{Method, Request, Response, Uri, Version, body::Body};
+use sync_wrapper::SyncWrapper;
 use tracing::{debug, trace, warn};
 
-use super::connect::capture::CaptureConnectionExtension;
-#[cfg(feature = "tokio")]
+#[cfg(all(
+    feature = "tokio",
+    not(any(target_family = "wasm", target_os = "fuchsia"))
+))]
 use super::connect::HttpConnector;
+use super::connect::capture::CaptureConnectionExtension;
 use super::connect::{Alpn, Connect, Connected, Connection};
+use super::exec::Exec;
+use super::lazy::{Started as Lazy, lazy as hyper_lazy};
 use super::pool::{self, Ver};
-
-use crate::common::{lazy as hyper_lazy, timer, Exec, Lazy, SyncWrapper};
+use super::timer;
 
 type BoxSendFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
 
@@ -63,6 +68,7 @@ pub struct Error {
 #[derive(Debug)]
 enum ErrorKind {
     Canceled,
+    #[cfg(feature = "http1")]
     ChannelClosed,
     Connect,
     UserUnsupportedRequestMethod,
@@ -118,7 +124,7 @@ impl Client<(), ()> {
     /// # Example
     ///
     /// ```
-    /// # #[cfg(feature = "tokio")]
+    /// # #[cfg(all(feature = "tokio", feature = "http2"))]
     /// # fn run () {
     /// use std::time::Duration;
     /// use hyper_util::client::legacy::Client;
@@ -484,7 +490,7 @@ where
     fn connect_to(
         &self,
         pool_key: PoolKey,
-    ) -> impl Lazy<Output = Result<pool::Pooled<PoolClient<B>, PoolKey>, Error>> + Send + Unpin
+    ) -> impl Lazy<Output = Result<pool::Pooled<PoolClient<B>, PoolKey>, Error>> + Send + Unpin + use<C, B>
     {
         let executor = self.exec.clone();
         let pool = self.pool.clone();
@@ -495,7 +501,6 @@ where
         let ver = self.config.ver;
         let is_ver_h2 = ver == Ver::Http2;
         let connector = self.connector.clone();
-        let dst = domain_as_uri(pool_key.clone());
         hyper_lazy(move || {
             // Try to take a "connecting lock".
             //
@@ -511,6 +516,7 @@ where
                     return Either::Right(future::err(canceled));
                 }
             };
+            let dst = domain_as_uri(pool_key);
             Either::Left(
                 connector
                     .connect(super::connect::sealed::Internal, dst)
@@ -994,7 +1000,7 @@ fn is_schema_secure(uri: &Uri) -> bool {
 /// # Example
 ///
 /// ```
-/// # #[cfg(feature = "tokio")]
+/// # #[cfg(all(feature = "tokio", feature = "http2"))]
 /// # fn run () {
 /// use std::time::Duration;
 /// use hyper_util::client::legacy::Client;
@@ -1057,7 +1063,7 @@ impl Builder {
     /// # Example
     ///
     /// ```
-    /// # #[cfg(feature = "tokio")]
+    /// # #[cfg(all(feature = "tokio", feature = "http2"))]
     /// # fn run () {
     /// use std::time::Duration;
     /// use hyper_util::client::legacy::Client;
@@ -1426,6 +1432,18 @@ impl Builder {
         self
     }
 
+    /// Sets the header table size to use for HTTP2.
+    ///
+    /// Passing `None` will do nothing.
+    ///
+    /// If not set, hyper will use a default.
+    #[cfg(feature = "http2")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "http2")))]
+    pub fn http2_header_table_size(&mut self, size: impl Into<Option<u32>>) -> &mut Self {
+        self.h2_builder.header_table_size(size);
+        self
+    }
+
     /// Sets an interval for HTTP2 Ping frames should be sent to keep a
     /// connection alive.
     ///
@@ -1492,7 +1510,7 @@ impl Builder {
     ///
     /// The default value is determined by the `h2` crate.
     ///
-    /// [`h2::client::Builder::max_concurrent_reset_streams`]: https://docs.rs/h2/client/struct.Builder.html#method.max_concurrent_reset_streams
+    /// [`h2::client::Builder::max_concurrent_reset_streams`]: https://docs.rs/h2/latest/h2/client/struct.Builder.html#method.max_concurrent_reset_streams
     #[cfg(feature = "http2")]
     #[cfg_attr(docsrs, doc(cfg(feature = "http2")))]
     pub fn http2_max_concurrent_reset_streams(&mut self, max: usize) -> &mut Self {
@@ -1500,18 +1518,51 @@ impl Builder {
         self
     }
 
-    /// Provide a timer to be used for h2
+    /// Configures the maximum number of local resets due to protocol errors made by the remote end.
     ///
-    /// See the documentation of [`h2::client::Builder::timer`] for more
+    /// See the documentation of [`h2::client::Builder::max_local_error_reset_streams`] for more
     /// details.
     ///
-    /// [`h2::client::Builder::timer`]: https://docs.rs/h2/client/struct.Builder.html#method.timer
-    pub fn timer<M>(&mut self, _timer: M) -> &mut Self
+    /// The default value is determined by the `h2` crate.
+    ///
+    /// [`h2::client::Builder::max_local_error_reset_streams`]: https://docs.rs/h2/latest/h2/client/struct.Builder.html#method.max_local_error_reset_streams
+    #[cfg(feature = "http2")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "http2")))]
+    pub fn http2_max_local_error_reset_streams(
+        &mut self,
+        max: impl Into<Option<usize>>,
+    ) -> &mut Self {
+        self.h2_builder.max_local_error_reset_streams(max);
+        self
+    }
+
+    /// Sets the `SETTINGS_MAX_CONCURRENT_STREAMS` option for HTTP2 connections.
+    ///
+    /// Passing `None` will do nothing.
+    ///
+    /// The default value is determined by the `h2` crate.
+    #[cfg(feature = "http2")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "http2")))]
+    pub fn http2_max_concurrent_streams(&mut self, max: impl Into<Option<u32>>) -> &mut Self {
+        self.h2_builder.max_concurrent_streams(max);
+        self
+    }
+
+    /// Provide a timer to be used for h2
+    ///
+    /// See the documentation of [`hyper::client::conn::http2::Builder::timer`] for more
+    /// details.
+    ///
+    /// [`hyper::client::conn::http2::Builder::timer`]: https://docs.rs/hyper/latest/hyper/client/conn/http2/struct.Builder.html#method.timer
+    pub fn timer<M>(
+        &mut self,
+        #[cfg_attr(not(feature = "http2"), allow(unused_variables))] timer: M,
+    ) -> &mut Self
     where
         M: Timer + Send + Sync + 'static,
     {
         #[cfg(feature = "http2")]
-        self.h2_builder.timer(_timer);
+        self.h2_builder.timer(timer);
         self
     }
 
@@ -1568,7 +1619,10 @@ impl Builder {
     }
 
     /// Build a client with this configuration and the default `HttpConnector`.
-    #[cfg(feature = "tokio")]
+    #[cfg(all(
+        feature = "tokio",
+        not(any(target_family = "wasm", target_os = "fuchsia"))
+    ))]
     pub fn build_http<B>(&self) -> Client<HttpConnector, B>
     where
         B: Body + Send,
@@ -1664,6 +1718,7 @@ impl Error {
         e!(SendRequest, src)
     }
 
+    #[cfg(feature = "http1")]
     fn closed(src: hyper::Error) -> Self {
         e!(ChannelClosed, src)
     }

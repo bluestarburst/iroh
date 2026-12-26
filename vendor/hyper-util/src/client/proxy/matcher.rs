@@ -45,11 +45,11 @@ pub struct Intercept {
 /// Construct with [`Matcher::builder()`].
 #[derive(Default)]
 pub struct Builder {
-    is_cgi: bool,
-    all: String,
-    http: String,
-    https: String,
-    no: String,
+    pub(super) is_cgi: bool,
+    pub(super) all: String,
+    pub(super) http: String,
+    pub(super) https: String,
+    pub(super) no: String,
 }
 
 #[derive(Clone)]
@@ -240,10 +240,10 @@ impl Builder {
         let mut builder = Self::from_env();
 
         #[cfg(all(feature = "client-proxy-system", target_os = "macos"))]
-        mac::with_system(&mut builder);
+        super::mac::with_system(&mut builder);
 
         #[cfg(all(feature = "client-proxy-system", windows))]
-        win::with_system(&mut builder);
+        super::win::with_system(&mut builder);
 
         builder
     }
@@ -470,12 +470,7 @@ impl NoProxy {
     pub fn contains(&self, host: &str) -> bool {
         // According to RFC3986, raw IPv6 hosts will be wrapped in []. So we need to strip those off
         // the end in order to parse correctly
-        let host = if host.starts_with('[') {
-            let x: &[_] = &['[', ']'];
-            host.trim_matches(x)
-        } else {
-            host
-        };
+        let host = crate::client::strip_ipv6_brackets(host);
         match host.parse::<IpAddr>() {
             // If we can parse an IP addr, then use it, otherwise, assume it is a domain
             Ok(ip) => self.ips.contains(ip),
@@ -572,131 +567,6 @@ mod builder {
     }
 }
 
-#[cfg(feature = "client-proxy-system")]
-#[cfg(target_os = "macos")]
-mod mac {
-    use system_configuration::core_foundation::base::CFType;
-    use system_configuration::core_foundation::dictionary::CFDictionary;
-    use system_configuration::core_foundation::number::CFNumber;
-    use system_configuration::core_foundation::string::{CFString, CFStringRef};
-    use system_configuration::dynamic_store::SCDynamicStoreBuilder;
-    use system_configuration::sys::schema_definitions::{
-        kSCPropNetProxiesHTTPEnable, kSCPropNetProxiesHTTPPort, kSCPropNetProxiesHTTPProxy,
-        kSCPropNetProxiesHTTPSEnable, kSCPropNetProxiesHTTPSPort, kSCPropNetProxiesHTTPSProxy,
-    };
-
-    pub(super) fn with_system(builder: &mut super::Builder) {
-        let store = if let Some(store) = SCDynamicStoreBuilder::new("hyper-util").build() {
-            store
-        } else {
-            return;
-        };
-
-        let proxies_map = if let Some(proxies_map) = store.get_proxies() {
-            proxies_map
-        } else {
-            return;
-        };
-
-        if builder.http.is_empty() {
-            let http_proxy_config = parse_setting_from_dynamic_store(
-                &proxies_map,
-                unsafe { kSCPropNetProxiesHTTPEnable },
-                unsafe { kSCPropNetProxiesHTTPProxy },
-                unsafe { kSCPropNetProxiesHTTPPort },
-            );
-            if let Some(http) = http_proxy_config {
-                builder.http = http;
-            }
-        }
-
-        if builder.https.is_empty() {
-            let https_proxy_config = parse_setting_from_dynamic_store(
-                &proxies_map,
-                unsafe { kSCPropNetProxiesHTTPSEnable },
-                unsafe { kSCPropNetProxiesHTTPSProxy },
-                unsafe { kSCPropNetProxiesHTTPSPort },
-            );
-
-            if let Some(https) = https_proxy_config {
-                builder.https = https;
-            }
-        }
-    }
-
-    fn parse_setting_from_dynamic_store(
-        proxies_map: &CFDictionary<CFString, CFType>,
-        enabled_key: CFStringRef,
-        host_key: CFStringRef,
-        port_key: CFStringRef,
-    ) -> Option<String> {
-        let proxy_enabled = proxies_map
-            .find(enabled_key)
-            .and_then(|flag| flag.downcast::<CFNumber>())
-            .and_then(|flag| flag.to_i32())
-            .unwrap_or(0)
-            == 1;
-
-        if proxy_enabled {
-            let proxy_host = proxies_map
-                .find(host_key)
-                .and_then(|host| host.downcast::<CFString>())
-                .map(|host| host.to_string());
-            let proxy_port = proxies_map
-                .find(port_key)
-                .and_then(|port| port.downcast::<CFNumber>())
-                .and_then(|port| port.to_i32());
-
-            return match (proxy_host, proxy_port) {
-                (Some(proxy_host), Some(proxy_port)) => Some(format!("{proxy_host}:{proxy_port}")),
-                (Some(proxy_host), None) => Some(proxy_host),
-                (None, Some(_)) => None,
-                (None, None) => None,
-            };
-        }
-
-        None
-    }
-}
-
-#[cfg(feature = "client-proxy-system")]
-#[cfg(windows)]
-mod win {
-    pub(super) fn with_system(builder: &mut super::Builder) {
-        let settings = if let Ok(settings) = windows_registry::CURRENT_USER
-            .open("Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings")
-        {
-            settings
-        } else {
-            return;
-        };
-
-        if settings.get_u32("ProxyEnable").unwrap_or(0) == 0 {
-            return;
-        }
-
-        if let Ok(val) = settings.get_string("ProxyServer") {
-            if builder.http.is_empty() {
-                builder.http = val.clone();
-            }
-            if builder.https.is_empty() {
-                builder.https = val;
-            }
-        }
-
-        if builder.no.is_empty() {
-            if let Ok(val) = settings.get_string("ProxyOverride") {
-                builder.no = val
-                    .split(';')
-                    .map(|s| s.trim())
-                    .collect::<Vec<&str>>()
-                    .join(",")
-                    .replace("*.", "");
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -781,6 +651,27 @@ mod tests {
         for host in &should_match {
             assert!(no_proxy.contains(host), "should contain {host:?}");
         }
+    }
+
+    #[cfg(all(feature = "client-proxy-system", windows))]
+    #[test]
+    fn test_windows_proxy_override_ip_wildcard() {
+        use crate::client::proxy::win;
+
+        let normalized =
+            win::normalize_proxy_override("127.*; 10.*.*.*; 192.168.*; 192.168.1.*; *.example.com");
+        let no_proxy = NoProxy::from_string(&normalized);
+
+        assert!(no_proxy.contains("127.0.0.1"));
+        assert!(no_proxy.contains("10.12.34.56"));
+        assert!(no_proxy.contains("192.168.42.1"));
+        assert!(no_proxy.contains("192.168.1.42"));
+        assert!(no_proxy.contains("www.example.com"));
+        assert!(!no_proxy.contains("128.0.0.1"));
+        assert!(!no_proxy.contains("192.169.42.1"));
+
+        let subnet = NoProxy::from_string(&win::normalize_proxy_override("192.168.1.*"));
+        assert!(!subnet.contains("192.168.2.42"));
     }
 
     macro_rules! p {
@@ -905,25 +796,31 @@ mod tests {
         };
 
         // should bypass proxy (case insensitive match)
-        assert!(p
-            .intercept(&"http://example.com".parse().unwrap())
-            .is_none());
-        assert!(p
-            .intercept(&"http://EXAMPLE.COM".parse().unwrap())
-            .is_none());
-        assert!(p
-            .intercept(&"http://Example.com".parse().unwrap())
-            .is_none());
+        assert!(
+            p.intercept(&"http://example.com".parse().unwrap())
+                .is_none()
+        );
+        assert!(
+            p.intercept(&"http://EXAMPLE.COM".parse().unwrap())
+                .is_none()
+        );
+        assert!(
+            p.intercept(&"http://Example.com".parse().unwrap())
+                .is_none()
+        );
 
         // subdomain should bypass proxy (case insensitive match)
-        assert!(p
-            .intercept(&"http://www.example.com".parse().unwrap())
-            .is_none());
-        assert!(p
-            .intercept(&"http://WWW.EXAMPLE.COM".parse().unwrap())
-            .is_none());
-        assert!(p
-            .intercept(&"http://Www.Example.Com".parse().unwrap())
-            .is_none());
+        assert!(
+            p.intercept(&"http://www.example.com".parse().unwrap())
+                .is_none()
+        );
+        assert!(
+            p.intercept(&"http://WWW.EXAMPLE.COM".parse().unwrap())
+                .is_none()
+        );
+        assert!(
+            p.intercept(&"http://Www.Example.Com".parse().unwrap())
+                .is_none()
+        );
     }
 }

@@ -10,10 +10,10 @@
 # See Cargo.toml.orig for the original contents.
 
 [package]
-edition = "2021"
-rust-version = "1.64"
+edition = "2024"
+rust-version = "1.85"
 name = "hyper-util"
-version = "0.1.20"
+version = "0.1.22"
 authors = ["Sean McArthur <sean@seanmonstar.com>"]
 build = false
 autolib = false
@@ -48,25 +48,27 @@ rustdoc-args = [
 [features]
 # OpenRTC opt-in physical TCP descriptor policy before bind/connect.
 native-socket-initializer = ["client-legacy"]
-__internal_happy_eyeballs_tests = []
 client = [
     "hyper/client",
-    "tokio/net",
     "dep:tracing",
     "dep:futures-channel",
     "dep:tower-service",
 ]
 client-legacy = [
     "client",
-    "dep:socket2",
     "tokio/sync",
-    "dep:libc",
     "dep:futures-util",
+    "dep:httparse",
+    "dep:sync_wrapper",
+    "dep:libc",
+    "dep:socket2",
 ]
 client-pool = [
     "client",
     "dep:futures-util",
+    "dep:slab",
     "dep:tower-layer",
+    "tokio/sync",
 ]
 client-proxy = [
     "client",
@@ -96,6 +98,10 @@ full = [
 ]
 http1 = ["hyper/http1"]
 http2 = ["hyper/http2"]
+rt-tracing-exec-force = [
+    "tokio",
+    "tracing",
+]
 server = ["hyper/server"]
 server-auto = [
     "server",
@@ -128,6 +134,10 @@ required-features = [
 ]
 
 [[example]]
+name = "client_tracing"
+path = "examples/client_tracing.rs"
+
+[[example]]
 name = "server"
 path = "examples/server.rs"
 required-features = [
@@ -145,16 +155,34 @@ required-features = [
     "server-auto",
 ]
 
+[[example]]
+name = "single_threaded_server"
+path = "examples/single_threaded_server.rs"
+required-features = [
+    "server",
+    "http1",
+    "http2",
+    "tokio",
+]
+
 [[test]]
-name = "legacy_client"
-path = "tests/legacy_client.rs"
+name = "legacy_client_connection_regression"
+path = "tests/legacy_client_connection_regression.rs"
+
+[[test]]
+name = "legacy_client_http1"
+path = "tests/legacy_client_http1.rs"
+
+[[test]]
+name = "legacy_client_http2"
+path = "tests/legacy_client_http2.rs"
 
 [[test]]
 name = "proxy"
 path = "tests/proxy.rs"
 
 [dependencies.base64]
-version = "0.22"
+version = "0.23"
 optional = true
 
 [dependencies.bytes]
@@ -175,15 +203,15 @@ version = "1.0"
 [dependencies.http-body]
 version = "1.0.0"
 
+[dependencies.httparse]
+version = "1"
+optional = true
+
 [dependencies.hyper]
-version = "1.8.0"
+version = "1.9.0"
 
 [dependencies.ipnet]
 version = "2.9"
-optional = true
-
-[dependencies.libc]
-version = "0.2"
 optional = true
 
 [dependencies.percent-encoding]
@@ -193,13 +221,16 @@ optional = true
 [dependencies.pin-project-lite]
 version = "0.2.4"
 
-[dependencies.socket2]
-version = ">=0.5.9, <0.7"
-features = ["all"]
+[dependencies.slab]
+version = "0.4.4"
+optional = true
+
+[dependencies.sync_wrapper]
+version = "1"
 optional = true
 
 [dependencies.tokio]
-version = "1"
+version = "1.49"
 optional = true
 default-features = false
 
@@ -212,7 +243,7 @@ version = "0.3"
 optional = true
 
 [dependencies.tracing]
-version = "0.1"
+version = "0.1.36"
 features = ["std"]
 optional = true
 default-features = false
@@ -241,6 +272,8 @@ features = [
     "macros",
     "test-util",
     "signal",
+    "net",
+    "io-util",
 ]
 
 [dev-dependencies.tokio-test]
@@ -249,13 +282,40 @@ version = "0.4"
 [dev-dependencies.tower-test]
 version = "0.4"
 
+[dev-dependencies.tracing-core]
+version = "0.1.29"
+
+[dev-dependencies.tracing-subscriber]
+version = "0.3"
+features = [
+    "fmt",
+    "registry",
+    "std",
+]
+default-features = false
+
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dev-dependencies.pnet_datalink]
 version = "0.35.0"
 
+[target.'cfg(not(any(target_family = "wasm", target_os = "fuchsia")))'.dependencies.libc]
+version = "0.2"
+optional = true
+
+[target.'cfg(not(any(target_family = "wasm", target_os = "fuchsia")))'.dependencies.socket2]
+version = "0.6"
+features = ["all"]
+optional = true
+
+[target.'cfg(not(any(target_family = "wasm", target_os = "fuchsia")))'.dependencies.tokio]
+version = "1.49"
+features = ["net"]
+optional = true
+default-features = false
+
 [target.'cfg(target_os = "macos")'.dependencies.system-configuration]
-version = "0.7"
+version = "0.8"
 optional = true
 
 [target."cfg(windows)".dependencies.windows-registry]
-version = ">=0.3, <0.7"
+version = ">=0.3, <0.102"
 optional = true

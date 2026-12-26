@@ -3,7 +3,8 @@
 //! This module contains:
 //!
 //! - A default [`HttpConnector`][] that does DNS resolution and establishes
-//!   connections over TCP.
+//!   connections over TCP. This connector is available with the `tokio`
+//!   feature on targets other than Wasm and Fuchsia.
 //! - Types to build custom connectors.
 //!
 //! # Connectors
@@ -26,7 +27,7 @@
 //! Or, fully written out:
 //!
 //! ```
-//! use std::{future::Future, net::SocketAddr, pin::Pin, task::{self, Poll}};
+//! use std::{net::SocketAddr, pin::Pin, task::{self, Poll}};
 //! use http::Uri;
 //! use tokio::net::TcpStream;
 //! use tower_service::Service;
@@ -65,27 +66,37 @@
 use std::{
     fmt::{self, Formatter},
     sync::{
-        atomic::{AtomicBool, Ordering},
         Arc,
+        atomic::{AtomicBool, Ordering},
     },
 };
 
 use ::http::Extensions;
 
-#[cfg(feature = "tokio")]
+#[cfg(all(
+    feature = "tokio",
+    not(any(target_family = "wasm", target_os = "fuchsia"))
+))]
 pub use self::http::{HttpConnector, HttpInfo};
-#[cfg(feature = "native-socket-initializer")]
+#[cfg(all(
+    feature = "tokio",
+    feature = "native-socket-initializer",
+    not(any(target_family = "wasm", target_os = "fuchsia"))
+))]
 pub use self::http::{NativeTcpSocketInitializer, NativeTcpSocketRef};
 
 #[cfg(feature = "tokio")]
 pub mod dns;
-#[cfg(feature = "tokio")]
+#[cfg(all(
+    feature = "tokio",
+    not(any(target_family = "wasm", target_os = "fuchsia"))
+))]
 mod http;
 
 pub mod proxy;
 
 pub(crate) mod capture;
-pub use capture::{capture_connection, CaptureConnection};
+pub use capture::{CaptureConnection, capture_connection};
 
 pub use self::sealed::Connect;
 
@@ -134,6 +145,7 @@ impl PoisonPill {
         self.poisoned.store(true, Ordering::Relaxed)
     }
 
+    #[cfg(any(feature = "http1", feature = "http2"))]
     pub(crate) fn poisoned(&self) -> bool {
         self.poisoned.load(Ordering::Relaxed)
     }
@@ -226,6 +238,7 @@ impl Connected {
 
     // Don't public expose that `Connected` is `Clone`, unsure if we want to
     // keep that contract...
+    #[cfg(any(feature = "http1", feature = "http2"))]
     pub(super) fn clone(&self) -> Connected {
         Connected {
             alpn: self.alpn,
@@ -304,7 +317,6 @@ where
 
 pub(super) mod sealed {
     use std::error::Error as StdError;
-    use std::future::Future;
 
     use ::http::Uri;
     use hyper::rt::{Read, Write};

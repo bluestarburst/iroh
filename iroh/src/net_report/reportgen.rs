@@ -30,7 +30,7 @@ use iroh_dns::dns::{DnsError, DnsResolver, StaggeredError};
 #[cfg(not(wasm_browser))]
 use iroh_relay::quic::QuicClient;
 use iroh_relay::{
-    RelayConfig, RelayMap, defaults::DEFAULT_RELAY_QUIC_PORT, http::RELAY_PROBE_PATH,
+    RelayConfig, RelayMap, defaults::DEFAULT_RELAY_QUIC_PORT, http::RELAY_PROBE_RELATIVE_PATH,
 };
 use n0_error::{e, stack_error};
 #[cfg(wasm_browser)]
@@ -841,7 +841,7 @@ async fn run_https_probe(
     >,
 ) -> Result<HttpsProbeReport, MeasureHttpsLatencyError> {
     trace!("HTTPS probe start");
-    let url = relay.join(RELAY_PROBE_PATH)?;
+    let url = relay.join(RELAY_PROBE_RELATIVE_PATH)?;
     #[cfg(wasm_browser)]
     let url = iroh_relay::http::browser_relay_url(url)?;
 
